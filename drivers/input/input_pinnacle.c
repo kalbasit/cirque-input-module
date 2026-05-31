@@ -369,11 +369,21 @@ static int pinnacle_read_abs(const struct device *dev) {
     return 0;
 }
 
+/* The ISR (pinnacle_gpio_cb) always masks the DR interrupt before queueing
+ * pinnacle_work_cb; the happy-path re-arm lives inside pinnacle_send_rel and
+ * pinnacle_send_abs. The report-data functions below have early-return paths
+ * (SPI errors, 0xFF status, SW_DR not asserted, no-data) that bypass send_*.
+ * Because the DR line is level-triggered (GPIO_INT_LEVEL_ACTIVE), leaving the
+ * interrupt masked after those returns silently kills the trackpad until a
+ * power-cycle. Re-arm explicitly on every early-return path.
+ */
 static void pinnacle_report_data_abs(const struct device *dev) {
-    int ret = pinnacle_read_abs(dev);
-    if (ret == 0) {
+    if (pinnacle_read_abs(dev) == 0) {
         pinnacle_send_abs(dev);
+        return;
     }
+    pinnacle_clear_status(dev);
+    set_int(dev, true);
 }
 
 static void pinnacle_report_data_abs_rel(const struct device *dev) {
@@ -381,9 +391,7 @@ static void pinnacle_report_data_abs_rel(const struct device *dev) {
     int16_t old_x = data->last_x;
     int16_t old_y = data->last_y;
 
-    int ret = pinnacle_read_abs(dev);
-
-    if (ret == 0) {
+    if (pinnacle_read_abs(dev) == 0) {
         int16_t dx = data->last_x - old_x;
         int16_t dy = data->last_y - old_y;
         const struct pinnacle_config *config = dev->config;
@@ -392,7 +400,10 @@ static void pinnacle_report_data_abs_rel(const struct device *dev) {
         dy /= config->abs_rel_divisor;
 
         pinnacle_send_rel(dev, (int8_t) dx, (int8_t) dy);
+        return;
     }
+    pinnacle_clear_status(dev);
+    set_int(dev, true);
 }
 
 static void pinnacle_report_data_rel(const struct device *dev) {
@@ -401,19 +412,19 @@ static void pinnacle_report_data_rel(const struct device *dev) {
     ret = pinnacle_seq_read(dev, PINNACLE_STATUS1, packet, 1);
     if (ret < 0) {
         LOG_ERR("read status: %d", ret);
-        return;
+        goto rearm;
     }
 
     LOG_HEXDUMP_DBG(packet, 1, "Pinnacle Status1");
 
     // Ignore 0xFF packets that indicate communcation failure, or if SW_DR isn't asserted
     if (packet[0] == 0xFF || !(packet[0] & PINNACLE_STATUS1_SW_DR)) {
-        return;
+        goto rearm;
     }
     ret = pinnacle_seq_read(dev, PINNACLE_2_2_PACKET0, packet, 3);
     if (ret < 0) {
         LOG_ERR("read packet: %d", ret);
-        return;
+        goto rearm;
     }
 
     LOG_HEXDUMP_DBG(packet, 3, "Pinnacle Packets");
@@ -435,6 +446,10 @@ static void pinnacle_report_data_rel(const struct device *dev) {
     // always claim touch changed
     data->last_z = 1;
     pinnacle_send_rel(dev, (int8_t) dx, (int8_t) dy);
+    return;
+rearm:
+    pinnacle_clear_status(dev);
+    set_int(dev, true);
 }
 
 static void pinnacle_work_cb(struct k_work *work) {
