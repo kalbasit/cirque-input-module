@@ -235,6 +235,18 @@ static int pinnacle_era_write(const struct device *dev, const uint16_t addr, uin
     return ret;
 }
 
+/* pinnacle_send_rel / pinnacle_send_abs run from pinnacle_work_cb on the system
+ * workqueue. input_report_*() posts to the input subsystem's bounded message
+ * queue (CONFIG_INPUT_MODE_THREAD). Using K_FOREVER here blocks the *caller's*
+ * context whenever that queue is full — and with ZMK the queue drains on the
+ * input thread, which fans every event out to BLE split-forwarding. Under
+ * back-pressure (slow/clogged BLE link) the queue fills, the K_FOREVER report
+ * blocks the system workqueue indefinitely, and every other sysworkq consumer
+ * (split forwarding, battery, debounce) dies with it — the half goes dark until
+ * a power-cycle. Report with K_NO_WAIT instead: drop the event under pressure
+ * rather than wedge the workqueue. A dropped relative delta self-corrects on the
+ * next sample; a dropped button edge is rare and far preferable to a dead half.
+ */
 static void pinnacle_send_rel(const struct device *dev, int8_t dx, int8_t dy) {
     const struct pinnacle_config *config = dev->config;
     struct pinnacle_data *data = dev->data;
@@ -249,7 +261,7 @@ static void pinnacle_send_rel(const struct device *dev, int8_t dx, int8_t dy) {
         for (int i = 0; i < 3; i++) {
             uint8_t btn_val = btn & BIT(i);
             if (btn_val != (data->btn_cache & BIT(i))) {
-                input_report_key(dev, INPUT_BTN_0 + i, btn_val ? 1 : 0, false, K_FOREVER);
+                input_report_key(dev, INPUT_BTN_0 + i, btn_val ? 1 : 0, false, K_NO_WAIT);
                 must_send = true;
             }
         }
@@ -281,13 +293,13 @@ static void pinnacle_send_rel(const struct device *dev, int8_t dx, int8_t dy) {
     if(touch_changed)
     {
         // Finalize the input event only if we have something to report
-        input_report_key(dev, INPUT_BTN_TOUCH, is_touching ? 1 : 0, false, K_FOREVER);
+        input_report_key(dev, INPUT_BTN_TOUCH, is_touching ? 1 : 0, false, K_NO_WAIT);
         must_send = true;
     }
 
     if(must_send) {
-        input_report_rel(dev, INPUT_REL_X, dx, false, K_FOREVER);
-        input_report_rel(dev, INPUT_REL_Y, dy, true, K_FOREVER); 
+        input_report_rel(dev, INPUT_REL_X, dx, false, K_NO_WAIT);
+        input_report_rel(dev, INPUT_REL_Y, dy, true, K_NO_WAIT); 
     }
 }
 
@@ -307,7 +319,7 @@ static void pinnacle_send_abs(const struct device *dev) {
         for (int i = 0; i < 3; i++) {
             uint8_t btn_val = btn & BIT(i);
             if (btn_val != (data->btn_cache & BIT(i))) {
-                input_report_key(dev, INPUT_BTN_0 + i, btn_val ? 1 : 0, false, K_FOREVER);
+                input_report_key(dev, INPUT_BTN_0 + i, btn_val ? 1 : 0, false, K_NO_WAIT);
             }
         }
     }
@@ -330,8 +342,8 @@ static void pinnacle_send_abs(const struct device *dev) {
         x = ((x - config->absolute_mode_clamp_min_x) * config->absolute_mode_scale_to_width) / (config->absolute_mode_clamp_max_x - config->absolute_mode_clamp_min_x);
         y = ((y - config->absolute_mode_clamp_min_y) * config->absolute_mode_scale_to_height) / (config->absolute_mode_clamp_max_y - config->absolute_mode_clamp_min_y);
 
-        input_report_abs(dev, INPUT_ABS_X, x, false, K_FOREVER);
-        input_report_abs(dev, INPUT_ABS_Y, y, true, K_FOREVER);
+        input_report_abs(dev, INPUT_ABS_X, x, false, K_NO_WAIT);
+        input_report_abs(dev, INPUT_ABS_Y, y, true, K_NO_WAIT);
     }
 
     return;
